@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+from collections import deque
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -399,6 +400,7 @@ async def run(args):
     LOG.info("音频设备初始化完成")
     history = ConversationHistory(HISTORY_FILE, model)
     headers = {"Authorization": f"Bearer {api_key}"}
+    detector_ws = None
     print("[4/5] 音频设备就绪，正在连接 Qwen Realtime…", flush=True)
     LOG.info("正在建立 Qwen Realtime WebSocket 连接：%s", url.split("?")[0])
 
@@ -416,19 +418,15 @@ async def run(args):
             LOG.info("收到服务端首事件：%s", first.get("type", "unknown"))
             if first.get("type") != "session.created":
                 LOG.info("连接首事件: %s", first.get("type"))
-            vad_threshold = float(os.getenv("VAD_THRESHOLD", "0.5"))
-            vad_silence_ms = int(os.getenv("VAD_SILENCE_MS", "500"))
-            LOG.info("VAD 参数：threshold=%.2f, silence_duration_ms=%d", vad_threshold, vad_silence_ms)
+            vad_threshold = float(os.getenv("INTERRUPT_VAD_THRESHOLD", os.getenv("VAD_THRESHOLD", "0.65")))
+            vad_silence_ms = int(os.getenv("INTERRUPT_VAD_SILENCE_MS", os.getenv("VAD_SILENCE_MS", "500")))
+            LOG.info("独立打断检测 VAD 参数：threshold=%.2f, silence_duration_ms=%d", vad_threshold, vad_silence_ms)
             session_cfg = {
                 "modalities": ["text", "audio"],
                 "voice": voice,
                 "input_audio_format": "pcm",
                 "output_audio_format": "pcm",
-                "turn_detection": {
-                    "type": vad_type,
-                    "threshold": vad_threshold,
-                    "silence_duration_ms": vad_silence_ms,
-                },
+                "turn_detection": None,
                 "tools": router.definitions(),
                 "tool_choice": "auto",
             }
@@ -442,18 +440,124 @@ async def run(args):
                     raise RuntimeError(evt.get("error", {}).get("message", str(evt)))
                 LOG.debug("初始化事件: %s", evt.get("type"))
             LOG.info("Realtime 会话配置成功")
+            # A second, context-isolated session only classifies interruption commands.
+            try:
+                detector_cm = websockets.connect(url, additional_headers=headers,
+                                                 max_size=16 * 1024 * 1024)
+            except TypeError:
+                detector_cm = websockets.connect(url, extra_headers=headers,
+                                                 max_size=16 * 1024 * 1024)
+            detector_ws = await detector_cm.__aenter__()
+            detector_first = json.loads(await detector_ws.recv())
+            if detector_first.get("type") != "session.created":
+                raise RuntimeError(f"打断检测会话初始化异常：{detector_first.get('type')}")
+            detector_cfg = {
+                "modalities": ["text"],
+                "instructions": (
+                    "你是独立语音打断检测器，不是聊天助手。只有清楚听到用户本人直接、完整地说出‘等等等等’"
+                    "（连续四个‘等’）时，才输出 INTERRUPT。只听到一到三个‘等’、其他停止表达、普通对话、"
+                    "问句、附和、环境声或含糊语音，一律输出 IGNORE。像是助手正在播放的语音或扬声器回声时，"
+                    "不得当成用户口令，输出 IGNORE。必须只输出 INTERRUPT 或 IGNORE，不得解释或复述。"
+                ),
+                "input_audio_format": "pcm",
+                "turn_detection": {"type": "server_vad", "threshold": vad_threshold,
+                                   "silence_duration_ms": vad_silence_ms},
+            }
+            await detector_ws.send(json.dumps({"type": "session.update", "session": detector_cfg}))
+            while True:
+                ack = json.loads(await detector_ws.recv())
+                if ack.get("type") == "session.updated":
+                    break
+                if ack.get("type") == "error":
+                    raise RuntimeError(f"打断检测会话配置失败：{ack.get('error', {})}")
+            LOG.info("独立打断检测会话已就绪（独立上下文、无工具、纯文本判定）")
+            history.write("interrupt_detector_ready", vad_threshold=vad_threshold,
+                          vad_silence_ms=vad_silence_ms)
             history.write("realtime_ready", vad=vad_type, tool_count=len(router.tools))
-            print(f"\n[5/5] 🎙️ Qwen Voice Agent 已就绪 | model={model} | VAD={vad_type}", flush=True)
+            print(f"\n[5/5] 🎙️ Qwen Voice Agent 已就绪 | model={model} | 独立口令打断", flush=True)
             print(f"工具数：{len(router.tools)}（本地 + MCP）", flush=True)
-            print("直接说话即可；Ctrl+C 退出。\n", flush=True)
+            print("直接说话即可；AI 播放时说‘等等等等’（连续四个等）可打断；Ctrl+C 退出。\n", flush=True)
+
+            detector_speech_active = asyncio.Event()
+            assistant_response_active = asyncio.Event()
+            pre_roll = deque(maxlen=8)
+            current_utterance: list[bytes] = []
+            utterance_started_during_playback = False
+            last_utterance: list[bytes] = []
+            last_utterance_was_interruptible = False
+            pending_interrupt_audio: list[bytes] | None = None
+            mic_send_lock = asyncio.Lock()
+
+            def output_is_active() -> bool:
+                    return (assistant_response_active.is_set() or audio.playing_event.is_set()
+                            or not audio.play_q.empty())
+
+            async def send_main_audio(chunks: list[bytes]):
+                    async with mic_send_lock:
+                        for chunk in chunks:
+                            await ws.send(json.dumps({"type": "input_audio_buffer.append",
+                                "audio": base64.b64encode(chunk).decode("ascii")}))
+
+            async def submit_user_turn(chunks: list[bytes]):
+                    if chunks:
+                        await send_main_audio(chunks)
+                        await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                        await ws.send(json.dumps({"type": "response.create"}))
 
             async def send_audio():
-                while True:
-                    data = await asyncio.to_thread(audio.read_mic)
-                    await ws.send(json.dumps({
-                        "type": "input_audio_buffer.append",
-                        "audio": base64.b64encode(data).decode("ascii"),
-                    }))
+                    while True:
+                        data = await asyncio.to_thread(audio.read_mic)
+                        pre_roll.append(data)
+                        if detector_speech_active.is_set():
+                            current_utterance.append(data)
+                            if not utterance_started_during_playback:
+                                await send_main_audio([data])
+                        await detector_ws.send(json.dumps({"type": "input_audio_buffer.append",
+                            "audio": base64.b64encode(data).decode("ascii")}))
+
+            async def recv_detector_events():
+                    nonlocal current_utterance, last_utterance
+                    nonlocal utterance_started_during_playback, last_utterance_was_interruptible
+                    nonlocal pending_interrupt_audio
+                    async for raw in detector_ws:
+                        evt = json.loads(raw)
+                        kind = evt.get("type", "")
+                        if kind == "input_audio_buffer.speech_started":
+                            utterance_started_during_playback = output_is_active()
+                            current_utterance = list(pre_roll)
+                            detector_speech_active.set()
+                            if not utterance_started_during_playback:
+                                await send_main_audio(current_utterance)
+                            LOG.info("独立检测器检测到语音起点：assistant_playing=%s",
+                                     utterance_started_during_playback)
+                        elif kind == "input_audio_buffer.speech_stopped":
+                            detector_speech_active.clear()
+                            last_utterance = current_utterance
+                            last_utterance_was_interruptible = utterance_started_during_playback
+                            if not utterance_started_during_playback:
+                                await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                                await ws.send(json.dumps({"type": "response.create"}))
+                            current_utterance = []
+                        elif kind in ("response.text.done", "response.output_text.done",
+                                      "response.audio_transcript.done"):
+                            decision = (evt.get("text") or evt.get("transcript") or "").strip().upper()
+                            LOG.info("独立打断检测判定：%r", decision)
+                            history.write("interrupt_detector_decision", decision=decision,
+                                          during_playback=last_utterance_was_interruptible)
+                            if (last_utterance_was_interruptible and decision == "INTERRUPT"
+                                    and last_utterance):
+                                print("\n🎤（确认打断口令）", flush=True)
+                                audio.interrupt_playback()
+                                pending_interrupt_audio = list(last_utterance)
+                                if assistant_response_active.is_set():
+                                    await ws.send(json.dumps({"type": "response.cancel"}))
+                                else:
+                                    chunks = pending_interrupt_audio
+                                    pending_interrupt_audio = None
+                                    await submit_user_turn(chunks)
+                            last_utterance_was_interruptible = False
+                        elif kind == "error":
+                            LOG.error("打断检测会话错误：%s", evt.get("error", {}))
 
             async def execute_tool(evt):
                 name = evt.get("name", "")
@@ -471,69 +575,55 @@ async def run(args):
                     LOG.exception("工具执行失败")
                     history.write("tool_call_failed", tool=name, call_id=call_id, error=str(exc))
                     output = json.dumps({"error": str(exc)}, ensure_ascii=False)
-                await ws.send(json.dumps({
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "function_call_output",
-                        "call_id": call_id,
-                        "output": output,
-                    },
-                }))
+                await ws.send(json.dumps({"type": "conversation.item.create", "item": {
+                    "type": "function_call_output", "call_id": call_id, "output": output}}))
 
             async def recv_events():
-                pending_tool_calls = []
-                async for raw in ws:
-                    evt = json.loads(raw)
-                    kind = evt.get("type", "")
-                    if kind == "response.audio.delta":
-                        audio.enqueue_audio(base64.b64decode(evt["delta"]))
-                    elif kind == "input_audio_buffer.speech_started":
-                        # Server VAD cancels the response; capture playback state before flushing.
-                        playback_active = audio.playing_event.is_set()
-                        queued_frames = audio.play_q.qsize()
-                        LOG.warning(
-                            "VAD speech_started：speaker_writing=%s, queued_audio_frames=%d",
-                            playback_active, queued_frames,
-                        )
-                        history.write("user_interrupted", speaker_writing=playback_active,
-                                      queued_audio_frames=queued_frames)
-                        audio.interrupt_playback()
-                        print("\n🎤（检测到插话）", flush=True)
-                    elif kind == "response.function_call_arguments.done":
-                        pending_tool_calls.append(evt)
-                    elif kind in ("conversation.item.input_audio_transcription.completed",
-                                  "response.audio_transcript.done"):
-                        label = "你" if kind.startswith("conversation.") else "AI"
-                        transcript = evt.get("transcript", "")
-                        history.write("user_transcript" if label == "你" else "assistant_transcript",
-                                      transcript=transcript, source_event=kind)
-                        print(f"\n[{label}] {transcript}", flush=True)
-                    elif kind == "response.done":
-                        status = evt.get("response", {}).get("status")
-                        history.write("response_done", status=status,
-                                      response_id=evt.get("response", {}).get("id"))
-                        if status == "cancelled":
-                            audio.interrupt_playback()
-                        # A single model response may contain multiple tool calls.
-                        # Return all outputs first, then request one follow-up response.
-                        if pending_tool_calls:
-                            calls = pending_tool_calls
-                            pending_tool_calls = []
-                            for call in calls:
-                                await execute_tool(call)
-                            await ws.send(json.dumps({
-                                "type": "response.create",
-                                "response": {"modalities": ["audio", "text"]},
-                            }))
-                    elif kind == "error":
-                        LOG.error("服务端返回错误事件：%s", evt.get("error", {}))
-                        history.write("server_error", error=evt.get("error", {}))
-                        print("\n[服务端错误]", evt.get("error", {}), flush=True)
-                    elif kind in ("session.updated", "response.created"):
-                        LOG.debug("%s", kind)
-            await asyncio.gather(send_audio(), recv_events())
+                    nonlocal pending_interrupt_audio
+                    pending_tool_calls = []
+                    async for raw in ws:
+                        evt = json.loads(raw)
+                        kind = evt.get("type", "")
+                        if kind == "response.audio.delta":
+                            audio.enqueue_audio(base64.b64decode(evt["delta"]))
+                        elif kind == "response.created":
+                            assistant_response_active.set()
+                        elif kind == "response.function_call_arguments.done":
+                            pending_tool_calls.append(evt)
+                        elif kind in ("conversation.item.input_audio_transcription.completed",
+                                      "response.audio_transcript.done"):
+                            label = "你" if kind.startswith("conversation.") else "AI"
+                            transcript = evt.get("transcript", "")
+                            history.write("user_transcript" if label == "你" else "assistant_transcript",
+                                          transcript=transcript, source_event=kind)
+                            print(f"\n[{label}] {transcript}", flush=True)
+                        elif kind == "response.done":
+                            assistant_response_active.clear()
+                            status = evt.get("response", {}).get("status")
+                            history.write("response_done", status=status,
+                                          response_id=evt.get("response", {}).get("id"))
+                            if status == "cancelled":
+                                audio.interrupt_playback()
+                            if pending_interrupt_audio is not None:
+                                chunks = pending_interrupt_audio
+                                pending_interrupt_audio = None
+                                await submit_user_turn(chunks)
+                            if pending_tool_calls:
+                                calls = pending_tool_calls
+                                pending_tool_calls = []
+                                for call in calls:
+                                    await execute_tool(call)
+                                await ws.send(json.dumps({"type": "response.create",
+                                    "response": {"modalities": ["audio", "text"]}}))
+                        elif kind == "error":
+                            LOG.error("服务端返回错误事件：%s", evt.get("error", {}))
+                            history.write("server_error", error=evt.get("error", {}))
+                            print("\n[服务端错误]", evt.get("error", {}), flush=True)
+            await asyncio.gather(send_audio(), recv_detector_events(), recv_events())
     finally:
         LOG.info("正在释放音频和 MCP 资源…")
+        if detector_ws is not None:
+            await detector_ws.close()
         audio.close()
         await mcp_manager.close()
         history.write("session_end")
