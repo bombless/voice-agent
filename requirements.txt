@@ -1,0 +1,4 @@
+websockets>=13.0
+PyAudio>=0.2.14
+python-dotenv>=1.0.1
+mcp>=1.2.0,<2.0
