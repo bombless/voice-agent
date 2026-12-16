@@ -426,7 +426,11 @@ async def run(args):
                 "voice": voice,
                 "input_audio_format": "pcm",
                 "output_audio_format": "pcm",
-                "turn_detection": None,
+                # The main session handles ordinary user turns with server VAD.
+                # The separate detector only receives microphone audio during playback.
+                "turn_detection": {"type": "server_vad", "threshold": vad_threshold,
+                                   "silence_duration_ms": vad_silence_ms,
+                                   "create_response": False, "interrupt_response": False},
                 "tools": router.definitions(),
                 "tool_choice": "auto",
             }
@@ -508,12 +512,21 @@ async def run(args):
                     while True:
                         data = await asyncio.to_thread(audio.read_mic)
                         pre_roll.append(data)
-                        if detector_speech_active.is_set():
-                            current_utterance.append(data)
-                            if not utterance_started_during_playback:
-                                await send_main_audio([data])
-                        await detector_ws.send(json.dumps({"type": "input_audio_buffer.append",
-                            "audio": base64.b64encode(data).decode("ascii")}))
+                        # During playback, route audio only to the interruption detector.
+                        # If a playback utterance is in progress, keep routing it there
+                        # until speech_stopped even if the assistant audio ends meanwhile.
+                        detector_route = (output_is_active() or
+                            (detector_speech_active.is_set() and utterance_started_during_playback))
+                        if detector_route:
+                            if detector_speech_active.is_set():
+                                current_utterance.append(data)
+                            await detector_ws.send(json.dumps({"type": "input_audio_buffer.append",
+                                "audio": base64.b64encode(data).decode("ascii")}))
+                        else:
+                            # Outside playback, the main session's server VAD segments
+                            # normal user turns; no interruption model audio is sent.
+                            await ws.send(json.dumps({"type": "input_audio_buffer.append",
+                                "audio": base64.b64encode(data).decode("ascii")}))
 
             async def recv_detector_events():
                     nonlocal current_utterance, last_utterance
@@ -523,20 +536,17 @@ async def run(args):
                         evt = json.loads(raw)
                         kind = evt.get("type", "")
                         if kind == "input_audio_buffer.speech_started":
-                            utterance_started_during_playback = output_is_active()
+                            # The detector only receives audio routed during playback,
+                            # so every utterance it detects is an interruption candidate.
+                            utterance_started_during_playback = True
                             current_utterance = list(pre_roll)
                             detector_speech_active.set()
-                            if not utterance_started_during_playback:
-                                await send_main_audio(current_utterance)
                             LOG.info("独立检测器检测到语音起点：assistant_playing=%s",
                                      utterance_started_during_playback)
                         elif kind == "input_audio_buffer.speech_stopped":
                             detector_speech_active.clear()
                             last_utterance = current_utterance
                             last_utterance_was_interruptible = utterance_started_during_playback
-                            if not utterance_started_during_playback:
-                                await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-                                await ws.send(json.dumps({"type": "response.create"}))
                             current_utterance = []
                         elif kind in ("response.text.done", "response.output_text.done",
                                       "response.audio_transcript.done"):
@@ -544,8 +554,8 @@ async def run(args):
                             LOG.info("独立打断检测判定：%r", decision)
                             history.write("interrupt_detector_decision", decision=decision,
                                           during_playback=last_utterance_was_interruptible)
-                            if (last_utterance_was_interruptible and decision == "INTERRUPT"
-                                    and last_utterance):
+                            if (last_utterance_was_interruptible and output_is_active()
+                                    and decision == "INTERRUPT" and last_utterance):
                                 print("\n🎤（确认打断口令）", flush=True)
                                 audio.interrupt_playback()
                                 pending_interrupt_audio = list(last_utterance)
@@ -584,7 +594,11 @@ async def run(args):
                     async for raw in ws:
                         evt = json.loads(raw)
                         kind = evt.get("type", "")
-                        if kind == "response.audio.delta":
+                        if kind == "input_audio_buffer.speech_stopped":
+                            # Main-session server VAD has committed a normal user turn.
+                            if not assistant_response_active.is_set():
+                                await ws.send(json.dumps({"type": "response.create"}))
+                        elif kind == "response.audio.delta":
                             audio.enqueue_audio(base64.b64decode(evt["delta"]))
                         elif kind == "response.created":
                             assistant_response_active.set()
