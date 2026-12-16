@@ -116,7 +116,17 @@ python voice_agent.py -v
 - 对有副作用的工具，建议在 MCP 服务端增加确认机制/权限控制；不要把任意 shell 执行工具无保护地暴露给模型。
 - 如模型端要求的工具 schema 与当前 `type=function` + `function` 包装不同，请按你所用模型版本的官方文档调整 `ToolRouter.definitions()`。
 
-## 7. 官方协议参考
+## 7. 每轮费用统计
+
+程序会在每轮主会话 `response.done` 时读取服务端返回的 Usage，并在下一轮 AI 回复开始时显示上一轮费用、主会话累计费用和独立打断检测会话累计费用。费用明细同时写入 `logs/conversations.jsonl` 的 `billing_usage` 事件。
+
+- 默认 `QWEN_BILLING_REGION=beijing`，适用于当前示例中的北京地域 MaaS endpoint；新加坡部署可设置为 `singapore`。
+- 金额以 USD 显示，单价按 Qwen Audio 3.1 Realtime Flash 官方价格表配置。
+- 只有服务端返回完整的音频/文本 Token 分类 Usage 时才计算费用；若当前 MaaS endpoint 不返回 Usage 或明细不完整，会明确显示“暂不可计算”，不会用猜测的音频时长冒充账单。
+- 当输出同时包含音频和文本时，按官方规则只计算音频输出费用；纯文本输出才计算文本输出费用。
+- 独立打断检测会话单独累计。服务端未返回该会话 Usage 时，该部分不会计入已统计合计。
+
+## 8. 官方协议参考
 
 - Qwen-Audio-Realtime 指南：https://www.alibabacloud.com/help/en/model-studio/qwen-audio-realtime-user-guides
 - WebSocket 接入与打断事件：https://www.alibabacloud.com/help/en/model-studio/audio-realtime-websocket-access

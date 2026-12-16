@@ -35,6 +35,94 @@ CHUNK = 1600  # 100 ms at 16 kHz
 CHANNELS = 1
 
 
+class UsageBilling:
+    """Best-effort per-response billing from server-reported token usage."""
+    # USD per million tokens. Defaults match the project's cn-beijing endpoint.
+    PRICES = {
+        "beijing": {"input_text": 0.212, "input_audio": 0.848,
+                    "output_text": 0.636, "output_audio": 1.696},
+        "singapore": {"input_text": 0.23, "input_audio": 0.93,
+                      "output_text": 0.70, "output_audio": 1.87},
+    }
+
+    def __init__(self, region: str):
+        self.region = region if region in self.PRICES else "beijing"
+        self.prices = self.PRICES[self.region]
+        self.main_total = 0.0
+        self.detector_total = 0.0
+        self.main_known = 0
+        self.detector_known = 0
+        self.previous_main = None
+
+    @staticmethod
+    def _number(obj, *keys):
+        for key in keys:
+            value = obj.get(key) if isinstance(obj, dict) else None
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return int(value)
+        return None
+
+    def record(self, event: dict, channel: str) -> dict:
+        response = event.get("response") or {}
+        usage = response.get("usage") or event.get("usage") or {}
+        if not isinstance(usage, dict) or not usage:
+            result = {"available": False, "reason": "服务端未返回 usage"}
+        else:
+            inp = usage.get("input_token_details") or usage.get("input_tokens_details") or {}
+            out = usage.get("output_token_details") or usage.get("output_tokens_details") or {}
+            input_audio = self._number(inp, "audio_tokens", "input_audio_tokens")
+            input_text = self._number(inp, "text_tokens", "input_text_tokens")
+            output_audio = self._number(out, "audio_tokens", "output_audio_tokens")
+            output_text = self._number(out, "text_tokens", "output_text_tokens")
+            input_audio = input_audio if input_audio is not None else self._number(usage, "input_audio_tokens")
+            input_text = input_text if input_text is not None else self._number(usage, "input_text_tokens")
+            output_audio = output_audio if output_audio is not None else self._number(usage, "output_audio_tokens")
+            output_text = output_text if output_text is not None else self._number(usage, "output_text_tokens")
+            if all(v is not None for v in (input_audio, input_text, output_audio, output_text)):
+                # The provider does not separately bill accompanying text when
+                # a response contains audio output.
+                billed_output = (output_audio * self.prices["output_audio"]
+                                 if output_audio > 0 else output_text * self.prices["output_text"])
+                cost = (input_audio * self.prices["input_audio"]
+                        + input_text * self.prices["input_text"] + billed_output) / 1_000_000
+                result = {"available": True, "input_audio_tokens": input_audio,
+                          "input_text_tokens": input_text, "output_audio_tokens": output_audio,
+                          "output_text_tokens": output_text, "total_tokens": self._number(usage, "total_tokens"),
+                          "cost_usd": cost}
+            else:
+                result = {"available": False, "reason": "usage 缺少音频/文本分类明细",
+                          "total_tokens": self._number(usage, "total_tokens")}
+
+        if result["available"]:
+            if channel == "main":
+                self.main_total += result["cost_usd"]
+                self.main_known += 1
+                self.previous_main = result
+            else:
+                self.detector_total += result["cost_usd"]
+                self.detector_known += 1
+        elif channel == "main":
+            self.previous_main = result
+        return result
+
+    def print_previous(self):
+        previous = self.previous_main
+        if previous is None:
+            return
+        print("\n┏━━ 上一轮模型费用 ━━━━━━━━━━━━━━", flush=True)
+        if previous.get("available"):
+            print("┃ 输入：音频 {input_audio_tokens:,} / 文本 {input_text_tokens:,} tokens".format(**previous), flush=True)
+            print("┃ 输出：音频 {output_audio_tokens:,} / 文本 {output_text_tokens:,} tokens".format(**previous), flush=True)
+            print("┃ 本轮：${:.8f} USD".format(previous["cost_usd"]), flush=True)
+        else:
+            print("┃ 本轮费用：暂不可计算（{}）".format(previous.get("reason", "无用量数据")), flush=True)
+        known_total = self.main_total + self.detector_total
+        print("┃ 主会话累计：${:.8f} USD（{} 轮有用量）".format(self.main_total, self.main_known), flush=True)
+        print("┃ 打断检测累计：${:.8f} USD（{} 轮有用量）".format(self.detector_total, self.detector_known), flush=True)
+        print("┃ 已统计合计：${:.8f} USD".format(known_total), flush=True)
+        print("┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", flush=True)
+
+
 class ConversationHistory:
     """Append-only JSONL transcript and tool-call history, one session per run."""
     def __init__(self, path: Path, model: str):
@@ -399,6 +487,12 @@ async def run(args):
     audio = AudioIO()
     LOG.info("音频设备初始化完成")
     history = ConversationHistory(HISTORY_FILE, model)
+    billing_region = os.getenv("QWEN_BILLING_REGION", "beijing").strip().lower()
+    if billing_region not in UsageBilling.PRICES:
+        LOG.warning("未知计费地域 %r，回退到北京价格", billing_region)
+        billing_region = "beijing"
+    billing = UsageBilling(billing_region)
+    LOG.info("费用统计已启用：region=%s, currency=USD", billing_region)
     headers = {"Authorization": f"Bearer {api_key}"}
     detector_ws = None
     print("[4/5] 音频设备就绪，正在连接 Qwen Realtime…", flush=True)
@@ -480,7 +574,7 @@ async def run(args):
             history.write("realtime_ready", vad=vad_type, tool_count=len(router.tools))
             print(f"\n[5/5] 🎙️ Qwen Voice Agent 已就绪 | model={model} | 独立口令打断", flush=True)
             print(f"工具数：{len(router.tools)}（本地 + MCP）", flush=True)
-            print("直接说话即可；AI 播放时说‘等等等等’（连续四个等）可打断；Ctrl+C 退出。\n", flush=True)
+            print("直接说话即可；AI 播放时说‘等等等等’（连续四个等）可打断；Ctrl+B 退出（Ctrl+C 也可尝试）。\n", flush=True)
 
             detector_speech_active = asyncio.Event()
             assistant_response_active = asyncio.Event()
@@ -566,6 +660,13 @@ async def run(args):
                                     pending_interrupt_audio = None
                                     await submit_user_turn(chunks)
                             last_utterance_was_interruptible = False
+                        elif kind == "response.done":
+                            usage_result = billing.record(evt, "detector")
+                            history.write("billing_usage", channel="interrupt_detector",
+                                          response_id=(evt.get("response") or {}).get("id"),
+                                          usage=usage_result,
+                                          server_usage=(evt.get("response") or {}).get("usage") or evt.get("usage"),
+                                          cumulative_usd=billing.detector_total)
                         elif kind == "error":
                             LOG.error("打断检测会话错误：%s", evt.get("error", {}))
 
@@ -591,6 +692,7 @@ async def run(args):
             async def recv_events():
                     nonlocal pending_interrupt_audio
                     pending_tool_calls = []
+                    continuing_after_tools = False
                     async for raw in ws:
                         evt = json.loads(raw)
                         kind = evt.get("type", "")
@@ -601,6 +703,10 @@ async def run(args):
                         elif kind == "response.audio.delta":
                             audio.enqueue_audio(base64.b64decode(evt["delta"]))
                         elif kind == "response.created":
+                            if continuing_after_tools:
+                                continuing_after_tools = False
+                            else:
+                                billing.print_previous()
                             assistant_response_active.set()
                         elif kind == "response.function_call_arguments.done":
                             pending_tool_calls.append(evt)
@@ -614,8 +720,16 @@ async def run(args):
                         elif kind == "response.done":
                             assistant_response_active.clear()
                             status = evt.get("response", {}).get("status")
+                            usage_result = billing.record(evt, "main")
                             history.write("response_done", status=status,
-                                          response_id=evt.get("response", {}).get("id"))
+                                          response_id=evt.get("response", {}).get("id"),
+                                          usage=usage_result)
+                            history.write("billing_usage", channel="main",
+                                          response_id=(evt.get("response") or {}).get("id"),
+                                          usage=usage_result,
+                                          server_usage=(evt.get("response") or {}).get("usage") or evt.get("usage"),
+                                          cumulative_usd=billing.main_total,
+                                          detector_cumulative_usd=billing.detector_total)
                             if status == "cancelled":
                                 audio.interrupt_playback()
                             if pending_interrupt_audio is not None:
@@ -623,6 +737,7 @@ async def run(args):
                                 pending_interrupt_audio = None
                                 await submit_user_turn(chunks)
                             if pending_tool_calls:
+                                continuing_after_tools = True
                                 calls = pending_tool_calls
                                 pending_tool_calls = []
                                 for call in calls:
@@ -633,16 +748,98 @@ async def run(args):
                             LOG.error("服务端返回错误事件：%s", evt.get("error", {}))
                             history.write("server_error", error=evt.get("error", {}))
                             print("\n[服务端错误]", evt.get("error", {}), flush=True)
-            await asyncio.gather(send_audio(), recv_detector_events(), recv_events())
+            # Windows Terminal usually forwards Ctrl+B as the control character
+            # '\\x02'. Listen on a daemon thread so a blocked microphone read
+            # in asyncio.to_thread() cannot prevent the user from stopping.
+            keyboard_stop = asyncio.Event()
+            keyboard_done = threading.Event()
+            loop = asyncio.get_running_loop()
+
+            def watch_ctrl_b():
+                try:
+                    import msvcrt
+                    while not keyboard_done.is_set():
+                        if msvcrt.kbhit() and msvcrt.getwch() == "\x02":
+                            print("\n收到 Ctrl+B，正在安全退出…", flush=True)
+                            loop.call_soon_threadsafe(keyboard_stop.set)
+                            return
+                        time.sleep(0.04)
+                except Exception:
+                    LOG.exception("Ctrl+B 键盘监听失败")
+
+            keyboard_thread = threading.Thread(
+                target=watch_ctrl_b, name="ctrl-b-listener", daemon=True)
+            keyboard_thread.start()
+            workers = [
+                asyncio.create_task(send_audio(), name="microphone_sender"),
+                asyncio.create_task(recv_detector_events(), name="interrupt_receiver"),
+                asyncio.create_task(recv_events(), name="main_receiver"),
+            ]
+            stop_task = asyncio.create_task(keyboard_stop.wait(), name="keyboard_stop")
+            try:
+                done, pending = await asyncio.wait(
+                    [*workers, stop_task], return_when=asyncio.FIRST_COMPLETED)
+                if stop_task in done:
+                    for task in workers:
+                        task.cancel()
+                    await asyncio.gather(*workers, return_exceptions=True)
+                else:
+                    # A worker ending means audio capture or a websocket receiver
+                    # has stopped. Do not gather forever while the remaining
+                    # microphone task keeps running; surface the real failure.
+                    ended = [task for task in done if task in workers]
+                    for task in pending:
+                        if task in workers:
+                            task.cancel()
+                    await asyncio.gather(
+                        *(task for task in workers if task in pending),
+                        return_exceptions=True)
+                    for task in ended:
+                        if task.cancelled():
+                            continue
+                        error = task.exception()
+                        if error is not None:
+                            raise RuntimeError(
+                                f"后台任务 {task.get_name()} 意外失败：{error}"
+                            ) from error
+                        raise RuntimeError(
+                            f"后台任务 {task.get_name()} 意外结束，语音服务已停止"
+                        )
+            finally:
+                keyboard_done.set()
+                stop_task.cancel()
+                await asyncio.gather(stop_task, return_exceptions=True)
     finally:
         LOG.info("正在释放音频和 MCP 资源…")
         if detector_ws is not None:
-            await detector_ws.close()
-        audio.close()
-        await mcp_manager.close()
-        history.write("session_end")
-        LOG.info("对话历史已保存：%s", HISTORY_FILE)
-        LOG.info("资源清理完成")
+            print("[退出] 正在关闭打断检测 WebSocket…", flush=True)
+            try:
+                await asyncio.wait_for(detector_ws.close(), timeout=8)
+                print("[退出] 打断检测 WebSocket 已关闭。", flush=True)
+            except Exception:
+                LOG.exception("关闭打断检测 WebSocket 失败/超时")
+                print("[退出] 关闭打断检测 WebSocket 遇到问题，继续清理。", flush=True)
+        print("[退出] 正在关闭音频设备…", flush=True)
+        try:
+            audio.close()
+            print("[退出] 音频设备已关闭。", flush=True)
+        except Exception:
+            LOG.exception("关闭音频设备失败")
+            print("[退出] 音频设备关闭遇到问题，继续清理。", flush=True)
+        print("[退出] 正在关闭 MCP 服务…", flush=True)
+        try:
+            await asyncio.wait_for(mcp_manager.close(), timeout=12)
+            print("[退出] MCP 服务已关闭。", flush=True)
+        except Exception:
+            LOG.exception("关闭 MCP 服务失败/超时")
+            print("[退出] MCP 清理遇到问题，继续结束。", flush=True)
+        try:
+            history.write("session_end")
+            LOG.info("对话历史已保存：%s", HISTORY_FILE)
+        except Exception:
+            LOG.exception("写入 session_end 失败")
+        LOG.info("资源清理流程结束")
+        print("[退出] 清理流程结束。", flush=True)
 
 
 def configure_logging(verbose: bool = False) -> None:
