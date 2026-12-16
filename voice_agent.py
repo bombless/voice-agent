@@ -299,6 +299,7 @@ class AudioIO:
 
         self.play_q: queue.Queue[bytes | None] = queue.Queue(maxsize=80)
         self.stop_event = threading.Event()
+        self.playing_event = threading.Event()
         self.player = threading.Thread(target=self._play_loop, daemon=True)
         self.player.start()
         LOG.info("麦克风和扬声器均已就绪")
@@ -315,7 +316,11 @@ class AudioIO:
                 with self.spk_lock:
                     if self.stop_event.is_set():
                         break
-                    self.spk.write(data)
+                    self.playing_event.set()
+                    try:
+                        self.spk.write(data)
+                    finally:
+                        self.playing_event.clear()
             except Exception:
                 if self.stop_event.is_set():
                     LOG.debug("关闭期间结束音频写入", exc_info=True)
@@ -411,6 +416,9 @@ async def run(args):
             LOG.info("收到服务端首事件：%s", first.get("type", "unknown"))
             if first.get("type") != "session.created":
                 LOG.info("连接首事件: %s", first.get("type"))
+            vad_threshold = float(os.getenv("VAD_THRESHOLD", "0.5"))
+            vad_silence_ms = int(os.getenv("VAD_SILENCE_MS", "500"))
+            LOG.info("VAD 参数：threshold=%.2f, silence_duration_ms=%d", vad_threshold, vad_silence_ms)
             session_cfg = {
                 "modalities": ["text", "audio"],
                 "voice": voice,
@@ -418,8 +426,8 @@ async def run(args):
                 "output_audio_format": "pcm",
                 "turn_detection": {
                     "type": vad_type,
-                    "threshold": float(os.getenv("VAD_THRESHOLD", "0.5")),
-                    "silence_duration_ms": int(os.getenv("VAD_SILENCE_MS", "500")),
+                    "threshold": vad_threshold,
+                    "silence_duration_ms": vad_silence_ms,
                 },
                 "tools": router.definitions(),
                 "tool_choice": "auto",
@@ -480,9 +488,16 @@ async def run(args):
                     if kind == "response.audio.delta":
                         audio.enqueue_audio(base64.b64decode(evt["delta"]))
                     elif kind == "input_audio_buffer.speech_started":
-                        # Server VAD cancels the response; flush local queued audio now.
+                        # Server VAD cancels the response; capture playback state before flushing.
+                        playback_active = audio.playing_event.is_set()
+                        queued_frames = audio.play_q.qsize()
+                        LOG.warning(
+                            "VAD speech_started：speaker_writing=%s, queued_audio_frames=%d",
+                            playback_active, queued_frames,
+                        )
+                        history.write("user_interrupted", speaker_writing=playback_active,
+                                      queued_audio_frames=queued_frames)
                         audio.interrupt_playback()
-                        history.write("user_interrupted")
                         print("\n🎤（检测到插话）", flush=True)
                     elif kind == "response.function_call_arguments.done":
                         pending_tool_calls.append(evt)
