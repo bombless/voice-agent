@@ -12,6 +12,8 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import queue
+import re
+import shutil
 import signal
 import sys
 import threading
@@ -120,6 +122,261 @@ class UsageBilling:
         print("┃ 主会话累计：${:.8f} USD（{} 轮有用量）".format(self.main_total, self.main_known), flush=True)
         print("┃ 打断检测累计：${:.8f} USD（{} 轮有用量）".format(self.detector_total, self.detector_known), flush=True)
         print("┃ 已统计合计：${:.8f} USD".format(known_total), flush=True)
+        print("┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", flush=True)
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+class FreeQuotaTracker:
+    """Query remaining free-tier quota via `bl usage free --model <model>`."""
+
+    def __init__(self, model: str, timeout: float = 15.0):
+        self.model = model
+        self.timeout = timeout
+        self.bl_cmd = shutil.which("bl")
+        self.enabled = False
+        self.prefer_json = True
+
+    @staticmethod
+    def _clean_text(text: str) -> str:
+        return _ANSI_ESCAPE_RE.sub("", text).strip()
+
+    @staticmethod
+    def _extract_error_detail(text: str, rc: int) -> str:
+        lines = [
+            ln.strip() for ln in text.splitlines()
+            if ln.strip()
+            and not re.match(r"^\(node:\d+\)\s+", ln.strip())
+            and not ln.strip().startswith("(Use `node --trace-warnings")
+        ]
+        if not lines:
+            return f"退出码 {rc}"
+        first = lines[0]
+        if first.startswith("{"):
+            try:
+                payload = json.loads(first)
+                err = payload.get("error") if isinstance(payload, dict) else None
+                if isinstance(err, dict) and err.get("message"):
+                    return str(err["message"])
+            except json.JSONDecodeError:
+                pass
+        return first
+
+    @staticmethod
+    def _format_number(value: Any) -> str:
+        if isinstance(value, bool):
+            return str(value)
+        if isinstance(value, int):
+            return f"{value:,}"
+        if isinstance(value, float):
+            return f"{int(value):,}" if value.is_integer() else f"{value:,.2f}"
+        return str(value)
+
+    async def _run_bl(self, extra_args: list[str]) -> tuple[int, str, str]:
+        assert self.bl_cmd is not None
+        # Strip PSModulePath so pwsh's PowerShell 7 module paths do not break
+        # `bl`'s internal Windows PowerShell 5.1 ACL check.
+        env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+        env["NO_COLOR"] = "1"
+        proc = await asyncio.create_subprocess_exec(
+            self.bl_cmd,
+            "usage",
+            "free",
+            "--model",
+            self.model,
+            *extra_args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(), timeout=self.timeout
+            )
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            raise
+        stdout = self._clean_text(stdout_b.decode("utf-8", errors="replace"))
+        stderr = self._clean_text(stderr_b.decode("utf-8", errors="replace"))
+        return proc.returncode or 0, stdout, stderr
+
+    def _parse_json_output(self, stdout: str) -> tuple[dict[str, Any] | None, str]:
+        try:
+            data = json.loads(stdout)
+        except json.JSONDecodeError:
+            return None, "non_json"
+        items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        if not items:
+            return None, "empty"
+        target = next(
+            (
+                item for item in items
+                if isinstance(item, dict)
+                and str(item.get("model", "")).lower() == self.model.lower()
+            ),
+            items[0] if isinstance(items[0], dict) else None,
+        )
+        if not isinstance(target, dict):
+            return None, "invalid"
+        return target, "ok"
+
+    def _parse_text_output(self, stdout: str) -> tuple[dict[str, Any] | None, str]:
+        if not stdout:
+            return None, "empty"
+        lowered = stdout.lower()
+        if "no free-tier quota found" in lowered or "未找到免费额度" in stdout:
+            return None, "empty"
+        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        if not lines:
+            return None, "empty"
+        for line in lines:
+            if line.lower().startswith(("error:", "错误：", "错误:")):
+                return None, line
+        row_re = re.compile(
+            rf"^{re.escape(self.model)}\s+\S+\s+([\d,]+)(?:\s*\(expired\))?\s+([\d,]+|-)\s+.*?(?:([\d.]+)%|expired|-)\s+(\S+)\s*$",
+            re.IGNORECASE,
+        )
+        for line in lines:
+            m = row_re.match(line)
+            if m:
+                rem = int(m.group(1).replace(",", ""))
+                tot = int(m.group(2).replace(",", "")) if m.group(2) != "-" else None
+                pct = float(m.group(3)) if m.group(3) else None
+                stop_raw = m.group(4).upper()
+                auto_stop: Any = True if stop_raw == "ON" else (False if stop_raw == "OFF" else None)
+                return {
+                    "model": self.model,
+                    "remaining": rem,
+                    "total": tot,
+                    "remainingPercent": pct,
+                    "autoStop": auto_stop,
+                }, "ok"
+        return {"model": self.model, "raw_lines": lines}, "ok"
+
+    async def query(self) -> tuple[dict[str, Any] | None, str]:
+        """Run `bl usage free --model <model>` and return (quota_info, reason)."""
+        if not self.bl_cmd:
+            return None, "未找到 bl 命令"
+
+        if self.prefer_json:
+            try:
+                rc, stdout, stderr = await self._run_bl(["--output", "json"])
+            except asyncio.TimeoutError:
+                return None, f"命令执行超时（>{self.timeout:.0f}s）"
+            except Exception as exc:
+                return None, f"执行异常：{exc}"
+
+            if rc == 0:
+                if not stdout:
+                    return None, "bl 无输出"
+                info, status = self._parse_json_output(stdout)
+                if status == "ok":
+                    return info, "ok"
+                if status == "empty":
+                    return None, f"未查询到 {self.model} 的免费额度"
+                if status == "non_json":
+                    self.prefer_json = False
+                    info, t_status = self._parse_text_output(stdout)
+                    if t_status == "ok":
+                        return info, "ok"
+                    return None, (
+                        f"未查询到 {self.model} 的免费额度"
+                        if t_status == "empty"
+                        else f"输出格式异常（{t_status}）"
+                    )
+                return None, "JSON 数据结构无效"
+
+            err_text = stderr or stdout
+            if rc == 2 or any(k in err_text.lower() for k in ("unknown flag", "unrecognized", "--output")):
+                self.prefer_json = False
+            else:
+                return None, self._extract_error_detail(err_text, rc)
+
+        try:
+            rc, stdout, stderr = await self._run_bl([])
+        except asyncio.TimeoutError:
+            return None, f"命令执行超时（>{self.timeout:.0f}s）"
+        except Exception as exc:
+            return None, f"执行异常：{exc}"
+
+        if rc != 0:
+            return None, self._extract_error_detail(stderr or stdout, rc)
+
+        info, status = self._parse_text_output(stdout)
+        if status == "ok":
+            return info, "ok"
+        if status == "empty":
+            return None, f"未查询到 {self.model} 的免费额度"
+        return None, status
+
+    async def check_startup(self) -> tuple[bool, str]:
+        """Check at startup whether `bl usage free --model <model>` works."""
+        info, reason = await self.query()
+        if info is None:
+            self.enabled = False
+            return False, reason
+        self.enabled = True
+        return True, self.format_summary(info)
+
+    def format_summary(self, info: dict[str, Any]) -> str:
+        if "raw_lines" in info:
+            return " | ".join(info["raw_lines"])
+        rem = info.get("remaining")
+        tot = info.get("total")
+        pct = info.get("remainingPercent")
+        parts = []
+        if rem is not None and tot is not None:
+            parts.append(f"剩余 {self._format_number(rem)} / {self._format_number(tot)}")
+        elif rem is not None:
+            parts.append(f"剩余 {self._format_number(rem)}")
+        if pct is not None:
+            parts.append(f"（{pct}%）")
+        if info.get("expires"):
+            parts.append(f"到期 {info['expires']}")
+        return " ".join(parts) if parts else "已获取到额度信息"
+
+    def print_quota(self, info: dict[str, Any]):
+        print("\n┏━━ 模型免费剩余额度（bl）━━━━━━━━━━", flush=True)
+        print(f"┃ 模型：{info.get('model') or self.model}", flush=True)
+        if "raw_lines" in info:
+            for line in info["raw_lines"]:
+                print(f"┃ {line}", flush=True)
+        else:
+            rem = info.get("remaining")
+            tot = info.get("total")
+            pct = info.get("remainingPercent")
+            if rem is not None and tot is not None:
+                pct_str = f"（剩余 {pct}%）" if pct is not None else ""
+                print(
+                    f"┃ 剩余额度：{self._format_number(rem)} / {self._format_number(tot)}{pct_str}",
+                    flush=True,
+                )
+            elif rem is not None:
+                pct_str = f"（剩余 {pct}%）" if pct is not None else ""
+                print(f"┃ 剩余额度：{self._format_number(rem)}{pct_str}", flush=True)
+            elif pct is not None:
+                print(f"┃ 剩余比例：{pct}%", flush=True)
+            meta = []
+            if info.get("expires"):
+                meta.append(f"到期时间：{info['expires']}")
+            auto_stop = info.get("autoStop")
+            if auto_stop is True:
+                meta.append("自动停止：ON")
+            elif auto_stop is False:
+                meta.append("自动停止：OFF")
+            elif auto_stop == "unsupported":
+                meta.append("自动停止：不支持")
+            if meta:
+                print("┃ " + " | ".join(meta), flush=True)
         print("┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", flush=True)
 
 
@@ -493,6 +750,14 @@ async def run(args):
         billing_region = "beijing"
     billing = UsageBilling(billing_region)
     LOG.info("费用统计已启用：region=%s, currency=USD", billing_region)
+    quota_tracker = FreeQuotaTracker(model)
+    quota_ok, quota_msg = await quota_tracker.check_startup()
+    if quota_ok:
+        LOG.info("免费额度查询已启用：model=%s, %s", model, quota_msg)
+        print(f"免费额度查询已启用（{model}）：{quota_msg}", flush=True)
+    else:
+        LOG.info("免费额度查询未启用（%s），将跳过余额打印", quota_msg)
+        print(f"免费额度查询未启用（{quota_msg}），将跳过余额打印。", flush=True)
     headers = {"Authorization": f"Bearer {api_key}"}
     detector_ws = None
     stop_reason: str | None = None
@@ -706,6 +971,13 @@ async def run(args):
                             if continuing_after_tools:
                                 continuing_after_tools = False
                             else:
+                                if billing.previous_main is not None and quota_tracker.enabled:
+                                    quota_info, quota_err = await quota_tracker.query()
+                                    if quota_info is not None:
+                                        quota_tracker.print_quota(quota_info)
+                                    else:
+                                        LOG.warning("查询免费剩余额度失败：%s", quota_err)
+                                        print(f"\n[免费额度] 查询失败：{quota_err}", flush=True)
                                 billing.print_previous()
                             assistant_response_active.set()
                         elif kind == "response.function_call_arguments.done":
