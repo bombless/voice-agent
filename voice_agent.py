@@ -495,6 +495,8 @@ async def run(args):
     LOG.info("费用统计已启用：region=%s, currency=USD", billing_region)
     headers = {"Authorization": f"Bearer {api_key}"}
     detector_ws = None
+    stop_reason: str | None = None
+    prev_sigint = None
     print("[4/5] 音频设备就绪，正在连接 Qwen Realtime…", flush=True)
     LOG.info("正在建立 Qwen Realtime WebSocket 连接：%s", url.split("?")[0])
 
@@ -520,11 +522,12 @@ async def run(args):
                 "voice": voice,
                 "input_audio_format": "pcm",
                 "output_audio_format": "pcm",
-                # The main session handles ordinary user turns with server VAD.
-                # The separate detector only receives microphone audio during playback.
+                # The main session handles ordinary user turns with server VAD,
+                # which automatically commits audio and creates a response on
+                # speech_stopped. The separate detector only receives mic audio
+                # during playback.
                 "turn_detection": {"type": "server_vad", "threshold": vad_threshold,
-                                   "silence_duration_ms": vad_silence_ms,
-                                   "create_response": False, "interrupt_response": False},
+                                   "silence_duration_ms": vad_silence_ms},
                 "tools": router.definitions(),
                 "tool_choice": "auto",
             }
@@ -598,12 +601,12 @@ async def run(args):
 
             async def submit_user_turn(chunks: list[bytes]):
                     if chunks:
+                        # Main session uses server_vad, which auto-commits and
+                        # creates a response once speech_stopped is detected.
                         await send_main_audio(chunks)
-                        await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-                        await ws.send(json.dumps({"type": "response.create"}))
 
             async def send_audio():
-                    while True:
+                    while not audio.stop_event.is_set():
                         data = await asyncio.to_thread(audio.read_mic)
                         pre_roll.append(data)
                         # During playback, route audio only to the interruption detector.
@@ -619,8 +622,9 @@ async def run(args):
                         else:
                             # Outside playback, the main session's server VAD segments
                             # normal user turns; no interruption model audio is sent.
-                            await ws.send(json.dumps({"type": "input_audio_buffer.append",
-                                "audio": base64.b64encode(data).decode("ascii")}))
+                            async with mic_send_lock:
+                                await ws.send(json.dumps({"type": "input_audio_buffer.append",
+                                    "audio": base64.b64encode(data).decode("ascii")}))
 
             async def recv_detector_events():
                     nonlocal current_utterance, last_utterance
@@ -696,11 +700,7 @@ async def run(args):
                     async for raw in ws:
                         evt = json.loads(raw)
                         kind = evt.get("type", "")
-                        if kind == "input_audio_buffer.speech_stopped":
-                            # Main-session server VAD has committed a normal user turn.
-                            if not assistant_response_active.is_set():
-                                await ws.send(json.dumps({"type": "response.create"}))
-                        elif kind == "response.audio.delta":
+                        if kind == "response.audio.delta":
                             audio.enqueue_audio(base64.b64decode(evt["delta"]))
                         elif kind == "response.created":
                             if continuing_after_tools:
@@ -732,11 +732,13 @@ async def run(args):
                                           detector_cumulative_usd=billing.detector_total)
                             if status == "cancelled":
                                 audio.interrupt_playback()
+                                pending_tool_calls.clear()
                             if pending_interrupt_audio is not None:
                                 chunks = pending_interrupt_audio
                                 pending_interrupt_audio = None
+                                pending_tool_calls.clear()
                                 await submit_user_turn(chunks)
-                            if pending_tool_calls:
+                            elif pending_tool_calls:
                                 continuing_after_tools = True
                                 calls = pending_tool_calls
                                 pending_tool_calls = []
@@ -748,27 +750,59 @@ async def run(args):
                             LOG.error("服务端返回错误事件：%s", evt.get("error", {}))
                             history.write("server_error", error=evt.get("error", {}))
                             print("\n[服务端错误]", evt.get("error", {}), flush=True)
-            # Windows Terminal usually forwards Ctrl+B as the control character
-            # '\\x02'. Listen on a daemon thread so a blocked microphone read
-            # in asyncio.to_thread() cannot prevent the user from stopping.
+            # Windows Terminal usually forwards Ctrl+B as '\x02' (and some
+            # console modes forward Ctrl+C as '\x03' instead of SIGINT). Listen
+            # on a daemon thread AND intercept SIGINT so a blocked microphone
+            # read in asyncio.to_thread() never prevents graceful shutdown.
             keyboard_stop = asyncio.Event()
             keyboard_done = threading.Event()
+            stop_requested = threading.Event()
             loop = asyncio.get_running_loop()
+            main_task = asyncio.current_task()
 
-            def watch_ctrl_b():
+            def request_stop(reason: str):
+                nonlocal stop_reason
+                if not stop_requested.is_set():
+                    stop_requested.set()
+                    stop_reason = reason
+                    print(f"\n收到 {reason}，正在安全退出…", flush=True)
+                    loop.call_soon_threadsafe(keyboard_stop.set)
+
+            if threading.current_thread() is threading.main_thread():
+                prev_sigint = signal.getsignal(signal.SIGINT)
+
+                def handle_sigint(signum, frame):
+                    if not stop_requested.is_set():
+                        request_stop("Ctrl+C")
+                        return
+                    # Second Ctrl+C forces immediate interruption.
+                    signal.signal(signal.SIGINT, prev_sigint)
+                    raise KeyboardInterrupt()
+
+                signal.signal(signal.SIGINT, handle_sigint)
+
+            def watch_keyboard():
                 try:
                     import msvcrt
                     while not keyboard_done.is_set():
-                        if msvcrt.kbhit() and msvcrt.getwch() == "\x02":
-                            print("\n收到 Ctrl+B，正在安全退出…", flush=True)
-                            loop.call_soon_threadsafe(keyboard_stop.set)
-                            return
+                        if msvcrt.kbhit():
+                            ch = msvcrt.getwch()
+                            if ch == "\x02":
+                                request_stop("Ctrl+B")
+                                return
+                            if ch == "\x03":
+                                if not stop_requested.is_set():
+                                    request_stop("Ctrl+C")
+                                else:
+                                    if main_task is not None:
+                                        loop.call_soon_threadsafe(main_task.cancel)
+                                    return
                         time.sleep(0.04)
                 except Exception:
-                    LOG.exception("Ctrl+B 键盘监听失败")
+                    LOG.exception("键盘退出监听失败")
 
             keyboard_thread = threading.Thread(
-                target=watch_ctrl_b, name="ctrl-b-listener", daemon=True)
+                target=watch_keyboard, name="ctrl-exit-listener", daemon=True)
             keyboard_thread.start()
             workers = [
                 asyncio.create_task(send_audio(), name="microphone_sender"),
@@ -776,24 +810,30 @@ async def run(args):
                 asyncio.create_task(recv_events(), name="main_receiver"),
             ]
             stop_task = asyncio.create_task(keyboard_stop.wait(), name="keyboard_stop")
+
+            async def cancel_tasks(tasks: list[asyncio.Task]):
+                pending_tasks = [t for t in tasks if not t.done()]
+                for task in pending_tasks:
+                    task.cancel()
+                if pending_tasks:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(*pending_tasks, return_exceptions=True),
+                            timeout=2)
+                    except asyncio.TimeoutError:
+                        LOG.warning("等待后台任务结束超时，继续清理")
+
             try:
                 done, pending = await asyncio.wait(
                     [*workers, stop_task], return_when=asyncio.FIRST_COMPLETED)
                 if stop_task in done:
-                    for task in workers:
-                        task.cancel()
-                    await asyncio.gather(*workers, return_exceptions=True)
+                    await cancel_tasks(workers)
                 else:
                     # A worker ending means audio capture or a websocket receiver
                     # has stopped. Do not gather forever while the remaining
                     # microphone task keeps running; surface the real failure.
                     ended = [task for task in done if task in workers]
-                    for task in pending:
-                        if task in workers:
-                            task.cancel()
-                    await asyncio.gather(
-                        *(task for task in workers if task in pending),
-                        return_exceptions=True)
+                    await cancel_tasks([task for task in pending if task in workers])
                     for task in ended:
                         if task.cancelled():
                             continue
@@ -807,9 +847,10 @@ async def run(args):
                         )
             finally:
                 keyboard_done.set()
-                stop_task.cancel()
-                await asyncio.gather(stop_task, return_exceptions=True)
+                await cancel_tasks([stop_task, *workers])
     finally:
+        if prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
         LOG.info("正在释放音频和 MCP 资源…")
         if detector_ws is not None:
             print("[退出] 正在关闭打断检测 WebSocket…", flush=True)
@@ -828,10 +869,11 @@ async def run(args):
             print("[退出] 音频设备关闭遇到问题，继续清理。", flush=True)
         print("[退出] 正在关闭 MCP 服务…", flush=True)
         try:
-            await asyncio.wait_for(mcp_manager.close(), timeout=12)
+            # Close in the same task that entered stdio_client's AnyIO cancel scope.
+            await mcp_manager.close()
             print("[退出] MCP 服务已关闭。", flush=True)
         except Exception:
-            LOG.exception("关闭 MCP 服务失败/超时")
+            LOG.exception("关闭 MCP 服务失败")
             print("[退出] MCP 清理遇到问题，继续结束。", flush=True)
         try:
             history.write("session_end")
@@ -840,6 +882,8 @@ async def run(args):
             LOG.exception("写入 session_end 失败")
         LOG.info("资源清理流程结束")
         print("[退出] 清理流程结束。", flush=True)
+    if stop_reason is not None:
+        raise KeyboardInterrupt()
 
 
 def configure_logging(verbose: bool = False) -> None:
